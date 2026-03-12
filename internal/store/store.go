@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -81,6 +82,9 @@ func OpenInDir(dir, project string) (*Store, error) {
 
 // OpenPath opens a SQLite database at the given path.
 func OpenPath(dbPath string) (*Store, error) {
+	_, statErr := os.Stat(dbPath)
+	dbExists := statErr == nil
+
 	dsn := dbPath + "?_journal_mode=WAL" +
 		"&_busy_timeout=5000" +
 		"&_foreign_keys=1" +
@@ -103,6 +107,13 @@ func OpenPath(dbPath string) (*Store, error) {
 	s := &Store{db: db, dbPath: dbPath}
 	s.q = s.db
 	if err := s.initSchema(); err != nil {
+		if dbExists && isDatabaseLockedErr(err) {
+			ok, verifyErr := s.hasCoreSchema(context.Background())
+			if verifyErr == nil && ok {
+				slog.Warn("store.init_schema.locked_skip", "path", dbPath, "err", err)
+				return s, nil
+			}
+		}
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
@@ -264,6 +275,31 @@ func (s *Store) initSchema() error {
 	_, _ = s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_edges_url_path ON edges(project, url_path_gen)`)
 
 	return nil
+}
+
+func (s *Store) hasCoreSchema(ctx context.Context) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('projects', 'file_hashes', 'nodes', 'edges')`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	count := 0
+	for rows.Next() {
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return count == 4, nil
+}
+
+func isDatabaseLockedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "database schema is locked")
 }
 
 // marshalProps serializes properties to JSON.

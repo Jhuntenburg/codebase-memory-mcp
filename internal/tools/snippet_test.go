@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/DeusData/codebase-memory-mcp/internal/store"
@@ -486,5 +487,54 @@ func TestSnippet_IncludeNeighbors_Enabled(t *testing.T) {
 	}
 	if !names["Run"] {
 		t.Error("expected Run in callee_names")
+	}
+}
+
+func TestSnippet_UsesSessionRootForSessionProject(t *testing.T) {
+	srv := testSnippetServer(t)
+
+	staleRoot := t.TempDir()
+	currentRoot := t.TempDir()
+
+	staleSource := `package main
+
+func HandleRequest() error {
+	return nil // stale
+}
+`
+	currentSource := `package main
+
+func HandleRequest() error {
+	return nil // current
+}
+`
+
+	if err := os.WriteFile(filepath.Join(staleRoot, "main.go"), []byte(staleSource), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(currentRoot, "main.go"), []byte(currentSource), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := srv.router.ForProject(srv.sessionProject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertProject(srv.sessionProject, staleRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	srv.sessionRoot = currentRoot
+
+	data := callSnippet(t, srv, "test-project.cmd.server.main.HandleRequest")
+	source, ok := data["source"].(string)
+	if !ok {
+		t.Fatalf("expected string source, got %T", data["source"])
+	}
+	if !strings.Contains(source, "current") {
+		t.Fatalf("expected snippet source from session root, got %q", source)
+	}
+	if strings.Contains(source, "stale") {
+		t.Fatalf("expected stale DB root to be ignored, got %q", source)
 	}
 }

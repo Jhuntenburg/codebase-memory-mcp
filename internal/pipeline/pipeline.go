@@ -51,7 +51,7 @@ func New(ctx context.Context, s *store.Store, repoPath string, mode discover.Ind
 	if mode == "" {
 		mode = discover.ModeFull
 	}
-	projectName := ProjectNameFromPath(repoPath)
+	projectName := CanonicalProjectName(repoPath)
 	return &Pipeline{
 		ctx:             ctx,
 		Store:           s,
@@ -62,6 +62,117 @@ func New(ctx context.Context, s *store.Store, repoPath string, mode discover.Ind
 		registry:        NewFunctionRegistry(),
 		importMaps:      make(map[string]map[string]string),
 	}
+}
+
+// ResolveCanonicalRoot resolves the canonical repository root for a given path.
+// If the path is a git linked worktree, it returns the main worktree root.
+// Otherwise, it returns the path unchanged.
+//
+// Handles three cases:
+//  1. Standard worktree: .git file with gitdir pointing to <main>/.git/worktrees/<name>
+//  2. Bare-repo worktree: .git file with gitdir pointing to <main>/.bare/worktrees/<name>
+//  3. Incomplete worktree: no .git file, but the parent directory is a bare-repo root
+//     that has worktree metadata for this directory (e.g. parent/.bare/worktrees/<dirname>)
+func ResolveCanonicalRoot(absPath string) string {
+	gitPath := filepath.Join(absPath, ".git")
+
+	info, err := os.Lstat(gitPath)
+	if err != nil {
+		// No .git at all — check if parent is a bare-repo root with worktree metadata
+		return resolveFromParent(absPath)
+	}
+	if info.IsDir() {
+		return absPath // .git is a directory — normal repo
+	}
+
+	// .git is a file — linked worktree or bare-repo worktree
+	return resolveFromGitFile(absPath, gitPath)
+}
+
+// resolveFromGitFile reads a .git file and resolves the worktree to its main repo root.
+func resolveFromGitFile(absPath, gitPath string) string {
+	data, err := os.ReadFile(gitPath)
+	if err != nil {
+		return absPath
+	}
+
+	content := strings.TrimSpace(string(data))
+	if !strings.HasPrefix(content, "gitdir: ") {
+		return absPath
+	}
+
+	gitdir := strings.TrimPrefix(content, "gitdir: ")
+
+	// Resolve relative gitdir paths
+	if !filepath.IsAbs(gitdir) {
+		gitdir = filepath.Join(absPath, gitdir)
+	}
+	gitdir = filepath.Clean(gitdir)
+
+	// Expected: <repo-root>/<gitdir-name>/worktrees/<name>
+	// where <gitdir-name> is typically .git or .bare
+	// Navigate up: worktrees dir → git/bare dir → repo root
+	worktreesDir := filepath.Dir(gitdir) // <repo>/.git/worktrees or <repo>/.bare/worktrees
+	if filepath.Base(worktreesDir) != "worktrees" {
+		return absPath
+	}
+	gitDir := filepath.Dir(worktreesDir) // <repo>/.git or <repo>/.bare
+	mainRoot := filepath.Dir(gitDir)     // <repo>
+	if mainRoot == "" || mainRoot == "." {
+		return absPath
+	}
+
+	slog.Debug("worktree.resolved", "from", absPath, "to", mainRoot)
+	return mainRoot
+}
+
+// resolveFromParent checks if the immediate parent directory is a bare-repo root.
+// This handles worktree directories that may not have a .git file yet, or whose
+// worktree metadata may not be fully set up.
+//
+// Detection: parent has a .git file pointing to a gitdir (bare-repo pattern),
+// and the current directory is not hidden (doesn't start with ".").
+// In bare-repo-with-worktrees layouts, all visible subdirectories are worktrees.
+func resolveFromParent(absPath string) string {
+	dirName := filepath.Base(absPath)
+	parent := filepath.Dir(absPath)
+	if parent == absPath || parent == "" {
+		return absPath
+	}
+
+	// Skip hidden directories — .bare, .cache, .claude, etc. are not worktrees
+	if strings.HasPrefix(dirName, ".") {
+		return absPath
+	}
+
+	// Check if parent has a .git file (bare-repo root pattern)
+	parentGitPath := filepath.Join(parent, ".git")
+	info, err := os.Lstat(parentGitPath)
+	if err != nil || info.IsDir() {
+		return absPath
+	}
+
+	// Read parent's .git file — must have gitdir: pointing somewhere
+	data, err := os.ReadFile(parentGitPath)
+	if err != nil {
+		return absPath
+	}
+	content := strings.TrimSpace(string(data))
+	if !strings.HasPrefix(content, "gitdir: ") {
+		return absPath
+	}
+
+	// Parent is a bare-repo root — this directory is a worktree checkout
+	slog.Debug("worktree.resolved_from_parent", "from", absPath, "to", parent)
+	return parent
+}
+
+// CanonicalProjectName returns the project name for a path, resolving git
+// worktrees to their main repository root before deriving the name.
+// Use this instead of ProjectNameFromPath when the input is a filesystem path
+// that might be a git worktree.
+func CanonicalProjectName(absPath string) string {
+	return ProjectNameFromPath(ResolveCanonicalRoot(absPath))
 }
 
 // ProjectNameFromPath derives a unique project name from an absolute path

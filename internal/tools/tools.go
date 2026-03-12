@@ -88,6 +88,17 @@ func (s *Server) syncProject(ctx context.Context, projectName, rootPath string) 
 		return nil
 	}
 	defer s.indexMu.Unlock()
+
+	releaseLock, acquired, err := s.tryProjectIndexLock(projectName)
+	if err != nil {
+		return fmt.Errorf("index lock: %w", err)
+	}
+	if !acquired {
+		slog.Debug("watcher.skip", "path", rootPath, "reason", "project_locked_by_other_process")
+		return nil
+	}
+	defer releaseLock()
+
 	st, err := s.router.ForProject(projectName)
 	if err != nil {
 		return fmt.Errorf("store for %s: %w", projectName, err)
@@ -113,11 +124,10 @@ func (s *Server) SessionProject() string {
 
 // SetSessionRoot sets the session root path directly (for CLI mode).
 func (s *Server) SetSessionRoot(rootPath string) {
-	go s.checkForUpdate()
 	s.sessionOnce.Do(func() {
 		s.sessionRoot = rootPath
 		if rootPath != "" {
-			s.sessionProject = pipeline.ProjectNameFromPath(rootPath)
+			s.sessionProject = pipeline.CanonicalProjectName(rootPath)
 		}
 	})
 }
@@ -126,11 +136,11 @@ func (s *Server) SetSessionRoot(rootPath string) {
 
 // onInitialized is called when the client sends notifications/initialized.
 func (s *Server) onInitialized(ctx context.Context, req *mcp.InitializedRequest) {
-	go s.checkForUpdate()
+	// go s.checkForUpdate() // disabled: no outbound network calls
 	s.sessionOnce.Do(func() {
 		s.sessionRoot = s.detectSessionRoot(ctx, req.Session)
 		if s.sessionRoot != "" {
-			s.sessionProject = pipeline.ProjectNameFromPath(s.sessionRoot)
+			s.sessionProject = pipeline.CanonicalProjectName(s.sessionRoot)
 			s.startAutoIndex()
 		}
 	})
@@ -138,11 +148,10 @@ func (s *Server) onInitialized(ctx context.Context, req *mcp.InitializedRequest)
 
 // onRootsChanged re-detects session root if not yet set.
 func (s *Server) onRootsChanged(ctx context.Context, req *mcp.RootsListChangedRequest) {
-	go s.checkForUpdate()
 	s.sessionOnce.Do(func() {
 		s.sessionRoot = s.detectSessionRoot(ctx, req.Session)
 		if s.sessionRoot != "" {
-			s.sessionProject = pipeline.ProjectNameFromPath(s.sessionRoot)
+			s.sessionProject = pipeline.CanonicalProjectName(s.sessionRoot)
 			s.startAutoIndex()
 		}
 	})
@@ -214,6 +223,23 @@ func (s *Server) startAutoIndex() {
 		if !hasDB {
 			s.indexStatus.Store("indexing")
 		}
+
+		releaseLock, acquired, lockErr := s.tryProjectIndexLock(s.sessionProject)
+		if lockErr != nil {
+			slog.Warn("autoindex.lock.err", "project", s.sessionProject, "err", lockErr)
+			if hasDB {
+				s.indexStatus.Store("ready")
+			}
+			return
+		}
+		if !acquired {
+			slog.Info("autoindex.skip", "project", s.sessionProject, "reason", "project_locked_by_other_process")
+			if hasDB {
+				s.indexStatus.Store("ready")
+			}
+			return
+		}
+		defer releaseLock()
 
 		st, err := s.router.ForProject(s.sessionProject)
 		if err != nil {

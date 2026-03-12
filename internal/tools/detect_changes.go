@@ -123,10 +123,11 @@ func (s *Server) resolveDetectRepo(effectiveProject string) (st *store.Store, re
 	if proj == nil {
 		return nil, "", "", errResult(fmt.Sprintf("project %q not found", effectiveProject))
 	}
-	if proj.RootPath == "" {
-		return nil, "", "", errResult("project has no root_path — reindex with repo_path")
+	repoPath, err = s.resolveProjectRoot(effectiveProject)
+	if err != nil {
+		return nil, "", "", errResult(fmt.Sprintf("resolve root: %v", err))
 	}
-	return st, proj.RootPath, projName, nil
+	return st, repoPath, projName, nil
 }
 
 func (s *Server) emptyDetectResponse() *mcp.CallToolResult {

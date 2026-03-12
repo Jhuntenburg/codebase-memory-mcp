@@ -43,11 +43,20 @@ func (s *Server) handleIndexRepository(ctx context.Context, req *mcp.CallToolReq
 		return errResult(fmt.Sprintf("invalid path: %v", err)), nil
 	}
 
-	projectName := pipeline.ProjectNameFromPath(absPath)
+	projectName := pipeline.CanonicalProjectName(absPath)
 
 	// Lock to prevent concurrent indexing with auto-sync watcher
 	s.indexMu.Lock()
 	defer s.indexMu.Unlock()
+
+	releaseLock, acquired, err := s.tryProjectIndexLock(projectName)
+	if err != nil {
+		return errResult(fmt.Sprintf("index lock: %v", err)), nil
+	}
+	if !acquired {
+		return errResult(fmt.Sprintf("index already in progress for project %q from another process; wait for it to finish or close the other Claude/editor session", projectName)), nil
+	}
+	defer releaseLock()
 
 	// Get per-project store
 	st, err := s.router.ForProject(projectName)

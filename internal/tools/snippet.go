@@ -97,12 +97,12 @@ func (s *Server) buildSnippetResponse(match *snippetMatch, includeNeighbors bool
 		return errResult(fmt.Sprintf("store: %v", stErr)), nil
 	}
 
-	proj, _ := st.GetProject(foundProject)
-	if proj == nil {
-		return errResult(fmt.Sprintf("project not found: %s", foundProject)), nil
+	rootPath, rootErr := s.resolveProjectRoot(foundProject)
+	if rootErr != nil {
+		return errResult(fmt.Sprintf("resolve root: %v", rootErr)), nil
 	}
 
-	absPath := filepath.Join(proj.RootPath, node.FilePath)
+	absPath := filepath.Join(rootPath, node.FilePath)
 
 	// Read the source file and extract lines
 	source, readErr := readLines(absPath, node.StartLine, node.EndLine)

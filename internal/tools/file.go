@@ -2,21 +2,25 @@ package tools
 
 import "fmt"
 
-// resolveProjectRoot finds a project root path by name or from session.
+// resolveProjectRoot returns the effective filesystem root for on-disk operations.
+// For the active session project, prefer the current session root so file reads and
+// git operations happen in the current worktree even when the shared DB was last
+// indexed from a different worktree.
 func (s *Server) resolveProjectRoot(project string) (string, error) {
 	if project == "*" || project == "all" {
 		return "", fmt.Errorf("cross-project queries are not supported; use list_projects to find a specific project name, or omit the project parameter to use the current session project")
-	}
-
-	// Use session root if available and no specific project requested
-	if project == "" && s.sessionRoot != "" {
-		return s.sessionRoot, nil
 	}
 
 	projName := s.resolveProjectName(project)
 	if projName == "" {
 		return "", fmt.Errorf("no projects indexed")
 	}
+
+	// For the active session project, always use the current worktree root.
+	if s.sessionRoot != "" && projName == s.sessionProject {
+		return s.sessionRoot, nil
+	}
+
 	if !s.router.HasProject(projName) {
 		return "", fmt.Errorf("project %q not found; use list_projects to see available projects", projName)
 	}

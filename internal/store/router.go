@@ -172,10 +172,112 @@ func (r *StoreRouter) DeleteProject(name string) error {
 }
 
 // HasProject checks if a .db file exists for the given project (without opening it).
+// If no exact match exists, it checks for old worktree-specific DBs that match the
+// canonical project name prefix and renames the best one (newest/largest) automatically.
 func (r *StoreRouter) HasProject(name string) bool {
 	dbPath := filepath.Join(r.dir, name+".db")
-	_, err := os.Stat(dbPath)
-	return err == nil
+	if _, err := os.Stat(dbPath); err == nil {
+		return true
+	}
+
+	// Try to find and migrate an old worktree-specific DB.
+	// Old names look like "<canonical>-<worktree>.db" (e.g. "X-ripm-develop.db" for canonical "X-ripm").
+	return r.migrateWorktreeDB(name)
+}
+
+// migrateWorktreeDB scans for old worktree-specific DB files that match the
+// canonical project name as a prefix, renames the best one to the canonical name,
+// and removes the others. Returns true if a migration occurred.
+func (r *StoreRouter) migrateWorktreeDB(canonicalName string) bool {
+	entries, err := os.ReadDir(r.dir)
+	if err != nil {
+		return false
+	}
+
+	prefix := canonicalName + "-"
+	type candidate struct {
+		name string
+		size int64
+	}
+	var candidates []candidate
+
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".db") {
+			continue
+		}
+		dbName := strings.TrimSuffix(e.Name(), ".db")
+		if !strings.HasPrefix(dbName, prefix) {
+			continue
+		}
+		// Skip WAL/SHM companion files
+		if strings.HasSuffix(e.Name(), "-wal") || strings.HasSuffix(e.Name(), "-shm") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		candidates = append(candidates, candidate{name: dbName, size: info.Size()})
+	}
+
+	if len(candidates) == 0 {
+		return false
+	}
+
+	// Pick the largest DB (most data) as the canonical one
+	best := candidates[0]
+	for _, c := range candidates[1:] {
+		if c.size > best.size {
+			best = c
+		}
+	}
+
+	// Close any open store for the old name
+	r.mu.Lock()
+	if s, ok := r.stores[best.name]; ok {
+		s.Close()
+		delete(r.stores, best.name)
+	}
+	r.mu.Unlock()
+
+	// Rename DB + WAL + SHM files
+	canonicalPath := filepath.Join(r.dir, canonicalName+".db")
+	oldPath := filepath.Join(r.dir, best.name+".db")
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		src := oldPath + suffix
+		dst := canonicalPath + suffix
+		if _, err := os.Stat(src); err == nil {
+			if err := os.Rename(src, dst); err != nil {
+				slog.Warn("worktree_migrate.rename", "src", src, "dst", dst, "err", err)
+				return false
+			}
+		}
+	}
+
+	slog.Info("worktree_migrate.renamed", "from", best.name, "to", canonicalName)
+
+	// Remove remaining old worktree DBs (they're stale duplicates)
+	for _, c := range candidates {
+		if c.name == best.name {
+			continue
+		}
+
+		// Close if open
+		r.mu.Lock()
+		if s, ok := r.stores[c.name]; ok {
+			s.Close()
+			delete(r.stores, c.name)
+		}
+		r.mu.Unlock()
+
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			p := filepath.Join(r.dir, c.name+".db"+suffix)
+			os.Remove(p)
+		}
+		slog.Info("worktree_migrate.removed_old", "name", c.name)
+	}
+
+	return true
 }
 
 // Dir returns the cache directory path.

@@ -57,6 +57,9 @@ func (s *Server) handleListProjects(_ context.Context, _ *mcp.CallToolRequest) (
 		}
 		if info.Name == s.sessionProject {
 			entry.IsSessionProject = true
+			if s.sessionRoot != "" {
+				entry.RootPath = s.sessionRoot
+			}
 		}
 		result = append(result, entry)
 	}
@@ -169,6 +172,9 @@ func (s *Server) handleIndexStatus(_ context.Context, req *mcp.CallToolRequest) 
 		if nodeCount == 0 {
 			result["index_type"] = "initial"
 		}
+	}
+	if isSessionProject && s.sessionRoot != "" {
+		result["root_path"] = s.sessionRoot
 	}
 
 	return jsonResult(result), nil

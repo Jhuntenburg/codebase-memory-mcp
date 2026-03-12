@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -812,6 +813,265 @@ func TestProjectNameUniqueness(t *testing.T) {
 	b := ProjectNameFromPath("/tmp/bench/erlang/lib/stdlib/src")
 	if a == b {
 		t.Errorf("collision: %q == %q", a, b)
+	}
+}
+
+// TestResolveCanonicalRoot_NormalRepo verifies that normal repos (with .git directory) are unchanged.
+func TestResolveCanonicalRoot_NormalRepo(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cbm-canonical-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	// Create a normal .git directory
+	if err := os.Mkdir(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ResolveCanonicalRoot(dir)
+	if got != dir {
+		t.Errorf("ResolveCanonicalRoot(%q) = %q, want %q (unchanged)", dir, got, dir)
+	}
+}
+
+// TestResolveCanonicalRoot_NoGit verifies that paths without .git are unchanged.
+func TestResolveCanonicalRoot_NoGit(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cbm-canonical-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	got := ResolveCanonicalRoot(dir)
+	if got != dir {
+		t.Errorf("ResolveCanonicalRoot(%q) = %q, want %q (unchanged)", dir, got, dir)
+	}
+}
+
+// TestResolveCanonicalRoot_LinkedWorktree verifies that linked worktrees resolve to main repo root.
+func TestResolveCanonicalRoot_LinkedWorktree(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cbm-canonical-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	// Create main repo structure: <dir>/mainrepo/.git/worktrees/feature/
+	mainRepo := filepath.Join(dir, "mainrepo")
+	worktreeGitDir := filepath.Join(mainRepo, ".git", "worktrees", "feature")
+	if err := os.MkdirAll(worktreeGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create worktree directory: <dir>/mainrepo/feature/
+	worktreePath := filepath.Join(dir, "mainrepo", "feature")
+	if err := os.MkdirAll(worktreePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write .git file in worktree pointing to main repo's worktree gitdir
+	gitFileContent := fmt.Sprintf("gitdir: %s\n", worktreeGitDir)
+	if err := os.WriteFile(filepath.Join(worktreePath, ".git"), []byte(gitFileContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ResolveCanonicalRoot(worktreePath)
+	if got != mainRepo {
+		t.Errorf("ResolveCanonicalRoot(%q) = %q, want %q", worktreePath, got, mainRepo)
+	}
+}
+
+// TestResolveCanonicalRoot_RelativeGitdir verifies worktrees with relative gitdir paths.
+func TestResolveCanonicalRoot_RelativeGitdir(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cbm-canonical-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	// Create main repo: <dir>/repo/.git/worktrees/wt1/
+	mainRepo := filepath.Join(dir, "repo")
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".git", "worktrees", "wt1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create worktree as sibling: <dir>/wt1/
+	worktreePath := filepath.Join(dir, "wt1")
+	if err := os.MkdirAll(worktreePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write .git file with relative path
+	relGitdir := filepath.Join("..", "repo", ".git", "worktrees", "wt1")
+	gitFileContent := fmt.Sprintf("gitdir: %s\n", relGitdir)
+	if err := os.WriteFile(filepath.Join(worktreePath, ".git"), []byte(gitFileContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ResolveCanonicalRoot(worktreePath)
+	if got != mainRepo {
+		t.Errorf("ResolveCanonicalRoot(%q) = %q, want %q", worktreePath, got, mainRepo)
+	}
+}
+
+// TestResolveCanonicalRoot_BareRepoWorktree verifies bare-repo worktrees (.bare/worktrees/<name>).
+func TestResolveCanonicalRoot_BareRepoWorktree(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cbm-canonical-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	// Create bare repo structure: <dir>/ripm/.bare/worktrees/develop/
+	mainRepo := filepath.Join(dir, "ripm")
+	worktreeGitDir := filepath.Join(mainRepo, ".bare", "worktrees", "develop")
+	if err := os.MkdirAll(worktreeGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create worktree: <dir>/ripm/develop/
+	worktreePath := filepath.Join(dir, "ripm", "develop")
+	if err := os.MkdirAll(worktreePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write .git file pointing to .bare/worktrees/develop
+	gitFileContent := fmt.Sprintf("gitdir: %s\n", worktreeGitDir)
+	if err := os.WriteFile(filepath.Join(worktreePath, ".git"), []byte(gitFileContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ResolveCanonicalRoot(worktreePath)
+	if got != mainRepo {
+		t.Errorf("ResolveCanonicalRoot(%q) = %q, want %q", worktreePath, got, mainRepo)
+	}
+}
+
+// TestResolveCanonicalRoot_BareRepoRoot verifies the bare repo root itself is unchanged.
+func TestResolveCanonicalRoot_BareRepoRoot(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cbm-canonical-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	// Create bare repo root: <dir>/ripm/.git is a file pointing to .bare
+	mainRepo := filepath.Join(dir, "ripm")
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".bare"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Root .git file points to .bare (no worktrees component)
+	if err := os.WriteFile(filepath.Join(mainRepo, ".git"), []byte("gitdir: ./.bare\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ResolveCanonicalRoot(mainRepo)
+	if got != mainRepo {
+		t.Errorf("ResolveCanonicalRoot(%q) = %q, want %q (unchanged for root)", mainRepo, got, mainRepo)
+	}
+}
+
+// TestResolveCanonicalRoot_IncompleteWorktree verifies detection when .git file is missing
+// but parent is a bare-repo root. Any non-hidden subdirectory resolves to the parent.
+func TestResolveCanonicalRoot_IncompleteWorktree(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cbm-canonical-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	// Create bare repo root: <dir>/ripm/.git file → .bare
+	mainRepo := filepath.Join(dir, "ripm")
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".bare"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, ".git"), []byte("gitdir: ./.bare\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create worktree directory WITHOUT a .git file (incomplete setup)
+	worktreePath := filepath.Join(dir, "ripm", "feature-x")
+	if err := os.MkdirAll(worktreePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ResolveCanonicalRoot(worktreePath)
+	if got != mainRepo {
+		t.Errorf("ResolveCanonicalRoot(%q) = %q, want %q", worktreePath, got, mainRepo)
+	}
+}
+
+// TestResolveCanonicalRoot_HiddenSubdir verifies that hidden directories
+// under a bare repo root are NOT resolved to the parent.
+func TestResolveCanonicalRoot_HiddenSubdir(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cbm-canonical-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	// Create bare repo root
+	mainRepo := filepath.Join(dir, "ripm")
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".bare"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, ".git"), []byte("gitdir: ./.bare\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// .cache is a hidden dir — should NOT resolve to parent
+	hiddenDir := filepath.Join(dir, "ripm", ".cache")
+	if err := os.MkdirAll(hiddenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ResolveCanonicalRoot(hiddenDir)
+	if got != hiddenDir {
+		t.Errorf("ResolveCanonicalRoot(%q) = %q, want %q (unchanged for hidden dir)", hiddenDir, got, hiddenDir)
+	}
+}
+
+// TestCanonicalProjectName_WorktreesShareName verifies that all worktrees produce the same project name.
+func TestCanonicalProjectName_WorktreesShareName(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cbm-canonical-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	// Create main repo
+	mainRepo := filepath.Join(dir, "ripm")
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".git", "worktrees", "develop"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".git", "worktrees", "release"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create worktrees
+	for _, wt := range []string{"develop", "release"} {
+		wtPath := filepath.Join(dir, "ripm", wt)
+		if err := os.MkdirAll(wtPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitdir := filepath.Join(mainRepo, ".git", "worktrees", wt)
+		content := fmt.Sprintf("gitdir: %s\n", gitdir)
+		if err := os.WriteFile(filepath.Join(wtPath, ".git"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mainName := CanonicalProjectName(mainRepo)
+	developName := CanonicalProjectName(filepath.Join(dir, "ripm", "develop"))
+	releaseName := CanonicalProjectName(filepath.Join(dir, "ripm", "release"))
+
+	if developName != mainName {
+		t.Errorf("develop worktree name %q != main name %q", developName, mainName)
+	}
+	if releaseName != mainName {
+		t.Errorf("release worktree name %q != main name %q", releaseName, mainName)
 	}
 }
 
